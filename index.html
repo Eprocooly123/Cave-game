@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Cave</title>
+<style>
+body{margin:0;background:#05070a;color:#cfd8d3;font-family:Georgia,serif;overflow:hidden}
+#ui{position:fixed;left:0;right:0;bottom:8%;text-align:center;padding:0 20px}
+button{font:inherit;font-size:22px;padding:14px 32px;background:#d9a441;color:#05070a;border:0;border-radius:4px}
+</style>
+</head>
+<body>
+<div id="ui"><p id="msg">Open this page in the Quest 3 browser.</p><button id="go" hidden>Enter VR</button></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const R = 9;          // cave size
+const ARM = 1.35;     // longer arms, like a gorilla
+const MAX_SPEED = 6.5;
+const V = () => new THREE.Vector3();
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020304);
+scene.fog = new THREE.FogExp2(0x020304, 0.09);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 60);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local');
+document.body.appendChild(renderer.domElement);
+
+const rig = new THREE.Group();
+rig.position.set(0, 1, 3);
+rig.add(camera);
+scene.add(rig);
+
+const mat = c => new THREE.MeshLambertMaterial({ color: c, flatShading: true });
+
+// Same input point gives the same bump, so there are no cracks
+function rough(geo, amount) {
+  const p = geo.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const n = Math.abs(Math.sin(x * 12.9 + y * 78.2 + z * 37.7) * 437.5) % 1;
+    const s = 1 + n * amount;
+    p.setXYZ(i, x * s, y * s, z * s);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const dome = new THREE.Mesh(rough(new THREE.IcosahedronGeometry(R + 0.1, 4), 0.07), mat(0x5a5048));
+dome.material.side = THREE.BackSide;
+scene.add(dome);
+const floor = new THREE.Mesh(new THREE.CircleGeometry(R + 1, 40), mat(0x3b342e));
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+
+// Boulders you can climb on: x, y, z, radius
+const rocks = [[3,0.2,-1,1.1],[-3.5,0.4,-2,1.5],[0,0.1,-4,0.8],[-2,0,3.5,0.7],
+  [5,0.8,2.5,1.6],[-6,1.6,1,1.4],[1.5,1.2,-7,1.8]];
+rocks.forEach(([x, y, z, r]) => {
+  const m = new THREE.Mesh(rough(new THREE.IcosahedronGeometry(r * 0.96, 1), 0.08), mat(0x6b6158));
+  m.position.set(x, y, z);
+  scene.add(m);
+});
+
+// Dim crystals so you can tell where you are
+[[-7,0.3,-4],[6.5,0.3,-5],[2,0.3,7.5]].forEach(([x, y, z]) => {
+  const c = new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.7, 5),
+    new THREE.MeshBasicMaterial({ color: 0x4fd6c4 }));
+  c.position.set(x, y, z);
+  const l = new THREE.PointLight(0x4fd6c4, 0.8, 5);
+  l.position.set(x, y + 0.5, z);
+  scene.add(c, l);
+});
+
+scene.add(new THREE.AmbientLight(0x404858, 0.45));
+const lantern = new THREE.PointLight(0xffc477, 1.3, 11);
+scene.add(lantern);
+
+// Push a ball of size r out of the floor, walls and boulders
+function collide(p, r) {
+  const q = p.clone();
+  if (q.y < r) q.y = r;
+  if (q.length() > R - r) q.setLength(R - r);
+  rocks.forEach(([x, y, z, rr]) => {
+    const c = new THREE.Vector3(x, y, z), d = q.clone().sub(c);
+    if (d.length() < rr + r) q.copy(c).add(d.setLength(rr + r));
+  });
+  return q;
+}
+
+const hands = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(grip);
+  const mesh = new THREE.Mesh(new THREE.IcosahedronGeometry(0.08, 1), mat(0x9a7b62));
+  mesh.visible = false;
+  scene.add(mesh);
+  const h = { grip, mesh, on: false, anchor: V(), normal: V(), ready: false };
+  grip.addEventListener('connected', () => { h.ready = true; mesh.visible = true; });
+  grip.addEventListener('disconnected', () => { h.ready = h.on = mesh.visible = false; });
+  return h;
+});
+
+const vel = V(), clock = new THREE.Clock(), head = V();
+let turnReady = true;
+
+function headPos() {
+  return head.copy(camera.position).applyQuaternion(rig.quaternion).add(rig.position);
+}
+
+function handPos(h) {
+  const offset = h.grip.position.clone().sub(camera.position)
+    .multiplyScalar(ARM).applyQuaternion(rig.quaternion);
+  return headPos().clone().add(offset);
+}
+
+// Right stick turns you 45 degrees
+function snapTurn() {
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  for (const s of session.inputSources) {
+    if (s.handedness !== 'right' || !s.gamepad) continue;
+    const x = s.gamepad.axes[2] || 0;
+    if (Math.abs(x) < 0.3) turnReady = true;
+    else if (turnReady && Math.abs(x) > 0.7) {
+      turnReady = false;
+      const before = headPos().clone();
+      rig.rotateY(-Math.sign(x) * Math.PI / 4);
+      rig.position.add(before.sub(headPos()));
+      hands.forEach(h => h.on = false);
+    }
+  }
+}
+
+function move(dt) {
+  snapTurn();
+  const push = V();
+  let count = 0;
+  hands.forEach(h => {
+    if (!h.ready) return;
+    const want = handPos(h);
+    if (h.on) {
+      const away = want.clone().sub(h.anchor);
+      // Let go when the hand lifts off or stretches too far
+      if (away.dot(h.normal) > 0.03 || away.length() > 0.9) h.on = false;
+    }
+    if (!h.on) {
+      const hit = collide(want, 0.08);
+      if (hit.distanceTo(want) > 0.002) {
+        h.on = true;
+        h.anchor.copy(hit);
+        h.normal.copy(hit).sub(want).normalize();
+      }
+    }
+    if (h.on) { push.add(h.anchor).sub(want); count++; }
+  });
+
+  const start = rig.position.clone();
+  if (count) {
+    rig.position.add(push.divideScalar(count));
+  } else {
+    vel.y -= 9.8 * dt;
+    rig.position.addScaledVector(vel, dt);
+  }
+
+  // Keep your body out of the rock
+  const body = headPos().clone();
+  body.y -= 0.5;
+  const fixed = collide(body, 0.4);
+  const fix = fixed.sub(body);
+  rig.position.add(fix);
+
+  if (count) {
+    // Remember how fast you pushed, so you can launch off
+    const v = rig.position.clone().sub(start).divideScalar(dt);
+    vel.lerp(v, 0.4).clampLength(0, MAX_SPEED);
+  } else if (fix.lengthSq() > 1e-8) {
+    const n = fix.normalize();
+    const into = vel.dot(n);
+    if (into < 0) vel.addScaledVector(n, -into);
+    vel.multiplyScalar(Math.max(0, 1 - 6 * dt));
+  }
+
+  hands.forEach(h => {
+    if (h.ready) h.mesh.position.copy(h.on ? h.anchor : collide(handPos(h), 0.08));
+  });
+}
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.033);
+  if (renderer.xr.isPresenting && dt > 0) move(dt);
+  lantern.position.copy(headPos());
+  renderer.render(scene, camera);
+});
+
+const go = document.getElementById('go'), msg = document.getElementById('msg'), ui = document.getElementById('ui');
+if (navigator.xr) navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+  if (!ok) return;
+  msg.textContent = 'Push off the ground and walls with your hands.';
+  go.hidden = false;
+});
+go.onclick = async () => {
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr');
+    await renderer.xr.setSession(session);
+    ui.hidden = true;
+    vel.set(0, 0, 0);
+    session.addEventListener('end', () => ui.hidden = false);
+  } catch (e) {
+    msg.textContent = 'VR did not start. Reload the page and try again.';
+  }
+};
+</script>
+</body>
+</html>
